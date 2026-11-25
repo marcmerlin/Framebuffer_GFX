@@ -195,9 +195,18 @@ public:
 
   size_t write(const uint8_t *buffer, size_t size) override {
     if (!buffer || size == 0) return 0;
-    if (hw && hw->availableForWrite() >= (int)size) {
-       hw->write(buffer, size);
-     }
+    if (hw) {
+      int want = (int)(size < 256 ? size : 256);
+      if (*hw && hw->availableForWrite() < want) {
+        unsigned long start = micros();
+        while (hw->availableForWrite() < want && (micros() - start) < 2000) {
+          delayMicroseconds(50);
+        }
+      }
+      int avail = hw->availableForWrite();
+      size_t to_write = (avail > 0) ? ((size_t)avail < size ? (size_t)avail : size) : 0;
+      if (to_write > 0) hw->write(buffer, to_write);
+    }
      if (client && client.connected()) {
        client.write(buffer, size);
      }
@@ -666,7 +675,7 @@ void send_slave_ip_to_master() {
 		checkinUdp.println(payloadStr);
 		checkinUdp.endPacket();
 		slave_ip_sent = true;
-		Serial.printf("Successfully sent Slave IP %s to Master at %s via UDP\r\n", payloadStr, Master_IP.toString().c_str());
+		Serial.printf("Successfully sent Slave IP %s to Master at %s via UDP\r\n", payloadStr.c_str(), Master_IP.toString().c_str());
 	    } else {
 		Serial.print("Cannot send slave IP to Master (unknown IP), will retry... ");
 		Serial.println(send_slave_ip_to_master_tries);
@@ -1057,8 +1066,6 @@ uint8_t parse_new_IP(uint64_t received_pattern) {
     uint8_t octet4 = (ip_part & 0x000000FF) / 1;
 
     if (received_pattern >= 0x100000000ULL) {
-	// Clear the 3rd bit to revert back to 192.x.x.x
-	octet1 &= ~0x20; 
 	IPAddress incoming_ip(octet1, octet2, octet3, octet4);
 	
 	bool known = false;
@@ -1422,14 +1429,20 @@ void wifi_setup(void (*main_page_callback)() = nullptr, void (*ota_start_callbac
   }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
 
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
+    if (WiFi.getMode() == WIFI_AP) return;
     uint8_t reason = info.wifi_sta_disconnected.reason;
     Serial.printf("\n[WiFi] Disconnected. Reason: %d\n", reason);
-    
+
     // Force a reconnect if the driver gives up (e.g., AUTH_FAIL or NO_AP_FOUND)
     if (reason == 202 || reason == 201 || reason == 4) {
-        Serial.println("[WiFi] Forcing manual reconnect...");
-        // Use WiFi.begin rather than WiFi.reconnect() to fully reset the station state
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        if (WIFI_SLAVE_MODE && !WIFI_CLIENT_TESTING_NETWORK) {
+            String ap_ssid = get_ap_ssid();
+            Serial.printf("[WiFi] Forcing manual reconnect to %s...\r\n", ap_ssid.c_str());
+            WiFi.begin(ap_ssid.c_str(), WIFI_AP_PASSWORD);
+        } else {
+            Serial.printf("[WiFi] Forcing manual reconnect... to %s\r\n", WIFI_SSID);
+            WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+        }
     }
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
@@ -1586,7 +1599,7 @@ extern void display_iphostname();
       // Truncate to 16 chars
       String truncated = new_id.substring(0, 16);
       
-      Serial.printf("%%%%%%%%%% saving hostname %s in %s\r\n", truncated, NVRAM_BUCKET);
+      Serial.printf("%%%%%%%%%% saving hostname %s in %s\r\n", truncated.c_str(), NVRAM_BUCKET);
       // Write directly using a key. No offsets needed.
       prefs.putString("hostname", truncated);
       prefs.end();
@@ -1730,6 +1743,7 @@ extern void display_iphostname();
   	set_nvram_master_slave_forceap(wifi_master_slave_forceap);
         } else {
   	  wifi_loop();
+  	  delay(1);
         }
       }
     }
@@ -1757,6 +1771,7 @@ extern void display_iphostname();
         } else {
   	// Serial can come from wifi, so allow it to run
   	wifi_loop();
+  	delay(1);
         }
       }
   
@@ -1764,9 +1779,7 @@ extern void display_iphostname();
       Serial.printf("Received new hostname %s, saving in flash\r\n", newhostname.c_str());
       set_hostname(newhostname);
       Serial.println("Track hostnames in linux with: avahi-browse -rt _arduino._tcp");
-      ArduinoOTA.end();
-      ArduinoOTA.setHostname(newhostname.c_str());
-      ArduinoOTA.begin();
+      restart_ota_service();
       display_iphostname();
     }
     else {
