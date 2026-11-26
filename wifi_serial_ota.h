@@ -436,19 +436,6 @@ static String lookup_client_hostname(IPAddress ip) {
 static void scan_mdns_client_hostnames() {
     if (WIFI_SLAVE_MODE || !wifi_network_stable) return;
 
-    static bool mdns_initialized = false;
-    if (!mdns_initialized) {
-        mdns_initialized = MDNS.begin(get_hostname().c_str());
-        if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
-            esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
-            if (ap_netif) mdns_netif_action(ap_netif, MDNS_EVENT_ENABLE_IP4);
-        }
-        if (WiFi.getMode() == WIFI_STA || WiFi.getMode() == WIFI_AP_STA) {
-            esp_netif_t *sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-            if (sta_netif) mdns_netif_action(sta_netif, MDNS_EVENT_ENABLE_IP4);
-        }
-    }
-
     int n = MDNS.queryService("arduino", "tcp");
     Serial.printf("[mDNS] queryService(_arduino._tcp) returned %d\r\n", n);
     if (n <= 0) return;
@@ -1031,7 +1018,7 @@ void send_to_slaves(const char *str) {
 	    WiFiClient slaveClient;
 	    if (slaveClient.connect(Slave_IPs[last_idx], 23, 200)) {
 		Serial.printf("Sending %s to %s via TCP\n\r", str, Slave_IPs[last_idx].toString().c_str());
-		// Send the raw ASCII pattern number. The slave's IR_Serial_Handler 
+		// Send the raw ASCII pattern number. The slave's Serial_Handler 
 		// loop will pick it up as digits and load it into new_pattern
 		slaveClient.print(str);
 		slaveClient.clear();
@@ -1067,28 +1054,14 @@ uint8_t parse_new_IP(uint64_t received_pattern) {
 
     if (received_pattern >= 0x100000000ULL) {
 	IPAddress incoming_ip(octet1, octet2, octet3, octet4);
-	
-	bool known = false;
-	for (uint8_t i = 0; i < slave_ip_count; i++) {
-	    if (Slave_IPs[i] == incoming_ip) {
-		known = true;
-		break;
-	    }
-	}
-	
-	if (!known) {
-	    if (slave_ip_count < MAX_SLAVES) {
-		Slave_IPs[slave_ip_count++] = incoming_ip;
-	    } else {
-		// Shift array left to enforce FIFO limit, dropping oldest IP
-		for (uint8_t i = 1; i < MAX_SLAVES; i++) {
-		    Slave_IPs[i - 1] = Slave_IPs[i];
-		}
-		Slave_IPs[MAX_SLAVES - 1] = incoming_ip;
-	    }
-	    Serial.print(">>>>>>>>>>>>>>>> ESP32 Master received and stored new Slave IP: ");
-	    Serial.println(incoming_ip.toString().c_str());
-	}
+	add_slave_ip(incoming_ip);
+	return 1;
+    } else if (received_pattern > 16777216) { // at least 4 bytes
+	// If the high bit isn't set, it's the standard rPi IP
+	// this is used in NFL, you could re-use this as any secondary IP
+	RPI_IP = IPAddress(octet1, octet2, octet3, octet4);
+	Serial.print("ESP32 received Rpi IP: ");
+	Serial.println(RPI_IP.toString().c_str());
 	return 1;
     }
     return 0;
@@ -1367,29 +1340,36 @@ void wifi_setup(void (*main_page_callback)() = nullptr, void (*ota_start_callbac
   #endif
 
   // We can use I/O pins and wires to set default config
-  if (!wifi_master_slave_forceap) {
+  // If slave mode is saved in NVRAM, allow switching to master via switch
+  // if we're not forceAP, allow upgrade from master (2) to forceap (3) 
+  // or upgrade from slave (1) to master or forceap.
+  if (wifi_master_slave_forceap < 3) {
     #ifdef ARDUINO_WAVESHARE_ESP32_S3_ZERO
       pinMode(WAVESHARE_MASTER_PIN, INPUT_PULLDOWN);  // top left, client/slave mode
       pinMode(WAVESHARE_FORCEAP_PIN, INPUT_PULLDOWN);
       pinMode(8, OUTPUT); // used as voltage source for wiring easiness
       digitalWrite(8, HIGH);
 
-      if (!digitalRead(WAVESHARE_MASTER_PIN)) {
-	  Serial.println(">>>>>>>>>>>>>> Waveshare Configured for Wifi client (slave) mode");
+      if (!digitalRead(WAVESHARE_MASTER_PIN) && wifi_master_slave_forceap < 2) {
+	  Serial.println(">>>>>>>>>>>>>> Waveshare Pin Configured for Wifi client (slave) mode");
 	  WIFI_SLAVE_MODE = true;
+	  WIFI_FORCEAP_MODE = false;
       } else if (digitalRead(WAVESHARE_FORCEAP_PIN)) {
-	  Serial.println(">>>>>>>>>>>>>> Waveshare Configured for Wifi ForceAP");
+	  Serial.println(">>>>>>>>>>>>>> Waveshare Pin Configured for Wifi ForceAP");
 	  WIFI_SLAVE_MODE = false;
 	  WIFI_FORCEAP_MODE = true;
       } else { 
-	  Serial.println(">>>>>>>>>>>>>> Waveshare Configured for Wifi AP mode but will try WIFI_SSID first");
+	  Serial.println(">>>>>>>>>>>>>> Waveshare Pin Configured for Wifi AP mode but will try WIFI_SSID first");
 	  Serial.println(">>>>>>>>>>>>>> AP/Slave may not work on some APs unless you configure proxy ARP on the AP");
 	  WIFI_SLAVE_MODE = false;
+	  WIFI_FORCEAP_MODE = false;
       }
     // and if nothing is done, we default as slave
     #else
-      Serial.println(">>>>>>>>>>>>>> Waveshare Configured for Wifi client (slave) mode");
-      WIFI_SLAVE_MODE = true;
+      if (wifi_master_slave_forceap < 2) {
+          Serial.println(">>>>>>>>>>>>>> LackOfPin Configured for Wifi client (slave) mode");
+          WIFI_SLAVE_MODE = true;
+      }
     #endif
   }
 
