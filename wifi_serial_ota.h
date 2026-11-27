@@ -74,10 +74,46 @@
 volatile bool wifi_network_stable = false;
 
 
-#include <WiFi.h>
+// Cross-platform WiFi/UDP headers for GenericSerialSplitter:
+// - ESP8266 uses <ESP8266WiFi.h> (no <WiFi.h>) + WiFiUDP.
+// - ESP32 Arduino Core 3.x uses NetworkUDP (<NetworkUdp.h>); Core 2.x uses WiFiUDP (<WiFiUdp.h>).
+// - RP2040/RP2350 (arduino-pico) and Arduino mbed/generic WiFi cores use <WiFi.h> + WiFiUDP.
+#if defined(ESP8266)
+  #include <ESP8266WiFi.h>
+  #include <WiFiUdp.h>
+  using SplitterUDP = WiFiUDP;
+#elif defined(ESP32)
+  #include <WiFi.h>
+  #if __has_include(<NetworkUdp.h>)
+    #include <NetworkUdp.h>
+    using SplitterUDP = NetworkUDP;
+  #else
+    #include <WiFiUdp.h>
+    using SplitterUDP = WiFiUDP;
+  #endif
+#else
+  #include <WiFi.h>
+  #include <WiFiUdp.h>
+  using SplitterUDP = WiFiUDP;
+#endif
 /// used for EVERY_N_SECONDS
 #include "FastLED.h"
 String get_hostname();
+
+// Enable non-blocking USB CDC backpressure protection ONLY on targets whose USB CDC
+// driver has a real availableForWrite() and a non-blocking operator bool():
+// - ESP32 HWCDC / USBCDC (ARDUINO_USB_CDC_ON_BOOT): prevents blocking when host closes port.
+// - RP2040/RP2350 Pico SDK SerialUSB: prevents 1s busy-wait in SerialUSB::write() when DTR=1 & host stops reading.
+// - Adafruit TinyUSB (USE_TINYUSB): prevents infinite hang in Adafruit_USBD_CDC::write() when DTR=1 & host stops reading.
+// Explicitly EXCLUDED on:
+// - Hardware UART targets (ESP32 UART0, ESP8266, RP2040 NO_USB): UART clocks out in hardware regardless of host.
+// - Arduino mbed (PluggableUSBSerial): inherits Print::availableForWrite()==0 (would drop 100% of output!),
+//   its operator bool() calls delay(1), and its write() already checks connected() natively.
+#if (defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT) || \
+    (defined(ARDUINO_ARCH_RP2040) && !defined(NO_USB) && !defined(DISABLE_USB_SERIAL)) || \
+    defined(USE_TINYUSB)
+  #define SPLITTER_USB_CDC_FLOWCTRL 1
+#endif
 
 // ####################################################################
 // Serial network splitter. Anything below here will get network serial
@@ -90,13 +126,17 @@ private:
   WiFiServer* server;
   WiFiClient client;
   bool serverStarted = false; 
-  NetworkUDP udpServer;
+  SplitterUDP udpServer;
   bool udpStarted = false;
   uint16_t udpPort;
   
   // Cooldown timer to prevent UDP polling from starving the network stack
   unsigned long lastUdpCheck = 0;
   const unsigned long UDP_COOLDOWN_MS = 100; // 10Hz limit
+#ifdef SPLITTER_USB_CDC_FLOWCTRL
+  int txBufMax = 0;
+  unsigned long txStalledUntilMs = 0;
+#endif
 
 public:
   GenericSerialSplitter(T& hardwareSerial, uint16_t port = 23) {
@@ -107,14 +147,24 @@ public:
 
   // Pass the initialization through to the underlying serial interface
   void begin(unsigned long baud) {
-    #ifdef ESP32
-      hw->setTxBufferSize(2048);
+    // ESP32 HardwareSerial (must be set BEFORE begin()) and HWCDC support setTxBufferSize().
+    // ESP32 TinyUSB (USB_SERIAL_IS_DEFINED), RP2040/RP2350, ESP8266, and mbed do NOT have setTxBufferSize().
+    #if defined(ESP32) && !defined(USB_SERIAL_IS_DEFINED)
+      hw->setTxBufferSize(4096);
     #endif
     hw->begin(baud);
-    // TinyUSB CDC: prevent blocking when host port is closed
-    // Hardware USB Serial/JTAG (HWCDC): drop immediately if 2KB ring buffer is full and no host reads
-    #if ARDUINO_USB_CDC_ON_BOOT
-    hw->setTxTimeoutMs(0);
+    // ESP32 USB CDC only (HWCDC & USBCDC): setTxTimeoutMs(0) prevents 2s stalls
+    // (20 * tx_timeout_ms in HWCDC::write()) and per-char cdc0_write_char() debug-log
+    // stalls when USB is plugged in with no host terminal reading.
+    // Other cores (RP2040/RP2350, ESP8266, mbed) do not have setTxTimeoutMs(); on RP2040/RP2350
+    // and USE_TINYUSB, SPLITTER_USB_CDC_FLOWCTRL avoids their blocking write() loops instead.
+    // NOTE: With setTxTimeoutMs(0), NEVER call HWCDC::flush() — in Core 3.x it sees
+    // tries == 0 and calls flushTXBuffer(NULL, 0), wiping all unsent TX bytes!
+    #if defined(ESP32) && defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+      hw->setTxTimeoutMs(0);
+    #endif
+    #ifdef SPLITTER_USB_CDC_FLOWCTRL
+      txBufMax = hw ? hw->availableForWrite() : 0;
     #endif
   }
 
@@ -124,15 +174,23 @@ public:
   }
 
   void restart() {
-    Serial.println("Inside SerialSplitter.restart()");
+    // Use hw->println() instead of global Serial: this class is defined before `#define Serial Splitter`
+    // and may wrap Serial1 or compile on builds where global Serial is disabled (e.g. RP2040 NO_USB).
+    if (hw) hw->println("Inside SerialSplitter.restart()");
     if (serverStarted) {
+      // ESP32 & arduino-pico (RP2040/RP2350) have WiFiServer::end();
+      // ESP8266 2.5.x only has stop()/close(); Arduino mbed MbedServer has neither.
+      #if defined(ESP32) || defined(ARDUINO_ARCH_RP2040)
         server->end();
+      #elif defined(ESP8266)
+        server->stop();
+      #endif
         serverStarted = false;
-        Serial.println("SerialSplitter.restart(): end Splitter");
+        if (hw) hw->println("SerialSplitter.restart(): end Splitter");
     }
     if (client) {
         client.stop();
-        Serial.println("SerialSplitter.restart(): stop client");
+        if (hw) hw->println("SerialSplitter.restart(): stop client");
     }
     if (udpStarted) {
         udpServer.stop(); 
@@ -141,12 +199,24 @@ public:
   }
 
   void handle() {
+    // ESP32, arduino-pico (RP2040/RP2350), and ESP8266 all provide WiFi.getMode() with WIFI_AP/WIFI_AP_STA.
+    // Generic Arduino WiFi cores (mbed, WiFiNINA, WiFiS3) lack getMode() and signal SoftAP via WL_AP_LISTENING.
+    #if defined(ESP32) || defined(ARDUINO_ARCH_RP2040) || defined(ESP8266)
     if (WiFi.status() != WL_CONNECTED && WiFi.getMode() != WIFI_AP && WiFi.getMode() != WIFI_AP_STA) {
         return; 
     }
+    #else
+    if (WiFi.status() != WL_CONNECTED
+    #ifdef WL_AP_LISTENING
+        && WiFi.status() != WL_AP_LISTENING
+    #endif
+    ) {
+        return;
+    }
+    #endif
 
     if (!serverStarted) {
-        Serial.println("SerialSplitter: (re)start");
+        if (hw) hw->println("SerialSplitter: (re)start");
         server->begin();
         serverStarted = true;
     }
@@ -154,69 +224,123 @@ public:
     // Enabling this in the past caused it to eat UDP broadcast from the master
     // hopefully UDP_COOLDOWN_MS will fix this and allow enabling safely
     if (!udpStarted) {
-        Serial.println("SerialSplitter: (re)start UDP");
+        if (hw) hw->println("SerialSplitter: (re)start UDP");
         if (udpServer.begin(udpPort)) {
             udpStarted = true;
         }
     }
 
+    // Accept incoming TCP client:
+    // - ESP32 3.x & arduino-pico (RP2040/RP2350): hasClient() + accept() (available() is deprecated) + setNoDelay().
+    // - ESP8266 2.5.x: hasClient() + available() (no accept()) + setNoDelay().
+    // - Arduino mbed / WiFiNINA / WiFiS3: standard available() only (no hasClient(), accept(), or setNoDelay()).
+    #if defined(ESP32) || defined(ARDUINO_ARCH_RP2040)
     if (server->hasClient()) {
       if (!client || !client.connected()) {
         if (client) client.stop();
-        // Fixed Core 3.x deprecation: converted available() to accept()
         client = server->accept(); 
 	// Prevent 3s blocking stalls if TCP client stops reading, and disable Nagle buffering
         client.setTimeout(0);
         client.setNoDelay(true);
-        client.println("\n--- Connected to ESP32 Serial Splitter ---");
+        client.println("\n--- Connected to Serial Splitter ---");
       } else {
-        // Fixed Core 3.x deprecation: converted available() to accept()
         WiFiClient reject = server->accept();
         reject.stop(); 
       }
     }
+    #elif defined(ESP8266)
+    if (server->hasClient()) {
+      if (!client || !client.connected()) {
+        if (client) client.stop();
+        client = server->available();
+        client.setTimeout(0);
+        client.setNoDelay(true);
+        client.println("\n--- Connected to Serial Splitter ---");
+      } else {
+        WiFiClient reject = server->available();
+        reject.stop();
+      }
+    }
+    #else
+    WiFiClient incoming = server->available();
+    if (incoming) {
+      if (!client || !client.connected()) {
+        if (client) client.stop();
+        client = incoming;
+        client.setTimeout(0);
+        client.println("\n--- Connected to Serial Splitter ---");
+      } else {
+        incoming.stop();
+      }
+    }
+    #endif
   }
 
   // --- STREAM/PRINT OUTPUT OVERRIDES ---
   
-  int availableForWrite() override {
+  // Omit `override`: ESP8266 2.5.x Print has no virtual availableForWrite(), so `override` fails to compile there;
+  // omitting it still overrides virtual Print::availableForWrite() on ESP32, RP2040/RP2350, and ArduinoCore-API/mbed.
+  int availableForWrite() {
     return hw ? hw->availableForWrite() : 0;
   }
 
+  // Pull in Print::write(const char*) and other overloads hidden by overriding write(uint8_t) / write(const uint8_t*, size_t)
+  using Print::write;
+
   size_t write(uint8_t c) override {
-    if (hw && hw->availableForWrite() > 0) {
-      hw->write(c);
-    }
-    if (client && client.connected()) {
-      client.write(c);
-    }
-    return 1;
+    return write(&c, 1);
   }
 
   size_t write(const uint8_t *buffer, size_t size) override {
     if (!buffer || size == 0) return 0;
     if (hw) {
-      int want = (int)(size < 256 ? size : 256);
-      if (*hw && hw->availableForWrite() < want) {
-        unsigned long start = micros();
-        while (hw->availableForWrite() < want && (micros() - start) < 2000) {
-          delayMicroseconds(50);
+      #ifdef SPLITTER_USB_CDC_FLOWCTRL
+      size_t sent = 0;
+      while (sent < size) {
+        size_t rem = size - sent;
+        // Keep short writes (<= 32B, e.g. "\r\n|D:326\r\n") atomic in one buffer write
+        // while staying safely below 64B TinyUSB CDC FIFOs (e.g. STM32 FS)
+        int need = (rem <= 32) ? (int)rem : 1;
+        int avail = hw->availableForWrite();
+        if (avail > txBufMax) txBufMax = avail;
+        if (avail < need && *hw && (int32_t)(millis() - txStalledUntilMs) >= 0) {
+          int prev_avail = avail;
+          unsigned long waitStart = micros();
+          while (hw->availableForWrite() <= prev_avail && (micros() - waitStart) < 3000) {
+            delayMicroseconds(50);
+            #ifdef USE_TINYUSB
+            // Adafruit_USBD_CDC::availableForWrite() does not pump TinyUSB (unlike RP2040 SerialUSB
+            // which calls tud_task(), or ESP32 HWCDC which is ISR-driven), so yield() is required here.
+            yield();
+            #endif
+          }
+          avail = hw->availableForWrite();
+          if (avail > txBufMax) txBufMax = avail;
+          if (avail <= prev_avail) {
+            // Host did not pick up a 1ms USB FS packet within 3ms: pause waiting for 50ms
+            txStalledUntilMs = millis() + 50;
+          }
         }
+        if (avail <= 0) break;
+        size_t chunk = (size_t)avail < rem ? (size_t)avail : rem;
+        hw->write(buffer + sent, chunk);
+        sent += chunk;
+        if (!(*hw) || (int32_t)(millis() - txStalledUntilMs) < 0) break;
       }
-      int avail = hw->availableForWrite();
-      size_t to_write = (avail > 0) ? ((size_t)avail < size ? (size_t)avail : size) : 0;
-      if (to_write > 0) hw->write(buffer, to_write);
+      #else
+      hw->write(buffer, size);
+      #endif
     }
-     if (client && client.connected()) {
-       client.write(buffer, size);
-     }
-     return size;
-   }
+    if (client && client.connected()) {
+      client.write(buffer, size);
+    }
+    return size;
+  }
 
   // --- STREAM INPUT OVERRIDES (TWO-WAY COMMS) ---
 
   int available() override { 
-    int total = hw->available();
+    int total = hw ? hw->available() : 0;
     if (client) {
       total += client.available();
     }
@@ -240,7 +364,7 @@ public:
     if (udpStarted && udpServer.available()) {
       return udpServer.read();
     }
-    return hw->read(); 
+    return hw ? hw->read() : -1;
   }
 
   int peek() override { 
@@ -250,13 +374,35 @@ public:
     if (udpStarted && udpServer.available()) {
       return udpServer.peek();
     }
-    return hw->peek(); 
+    return hw ? hw->peek() : -1;
   }
 
   void flush() override { 
-    if (hw) {
+    if (!hw) return;
+    #if defined(HWCDC_SERIAL_IS_DEFINED)
+      // Do NOT call hw->flush() on HWCDC: Core 3.x HWCDC::flush() calls
+      // flushTXBuffer(NULL, 0) and deletes queued TX data when tx_timeout_ms == 0
+      // or when isCDC_Connected() flaps. Wait non-destructively while host drains.
+      if (!(*hw) || (int32_t)(millis() - txStalledUntilMs) < 0) return;
+      int prev_avail = hw->availableForWrite();
+      if (prev_avail > txBufMax) txBufMax = prev_avail;
+      unsigned long last_progress = micros();
+      while (txBufMax > 0 && prev_avail < txBufMax) {
+        delayMicroseconds(100);
+        int cur_avail = hw->availableForWrite();
+        if (cur_avail > txBufMax) txBufMax = cur_avail;
+        if (cur_avail > prev_avail) {
+          prev_avail = cur_avail;
+          last_progress = micros();
+        } else if ((micros() - last_progress) > 3000) {
+          txStalledUntilMs = millis() + 50;
+          break;
+        }
+      }
+    #else
+      // Non-destructive on ESP32 UART0/USBCDC, RP2040/RP2350 SerialUSB/TinyUSB, ESP8266, and mbed
       hw->flush();
-    }
+    #endif
   }
 };
 
@@ -467,8 +613,7 @@ void onApEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
         // The AP interface is now fully up and running
 	// Need |St for serial sync with Pi
 	// but this is likely too early ESP32 is not going to be ready for the reply
-        Serial.printf("|Started WIFI AP successfully! IP: %s on channel ", WiFi.softAPIP().toString().c_str());
-	Serial.println(WiFi.channel());
+        Serial.printf("\r\n|Started WIFI AP successfully! IP: %s on channel %d\r\n", WiFi.softAPIP().toString().c_str(), WiFi.channel());
 	if (wifi_connect_callback) wifi_connect_callback();
         break;
 
@@ -748,7 +893,7 @@ void wifi_ap_mode_cb(const char *pageName, const char *parameterName, int value,
     wifi_master_slave_forceap = (uint8_t) value; // 1=slave, 2=AP/master, 3=ForceAP
     set_wifi_mode(wifi_master_slave_forceap);
     #ifdef NVRAM
-    Serial.printf("Saving Wifi Mode %d to NVRAM\n\r", wifi_master_slave_forceap);
+    Serial.printf("Saving Wifi Mode %d to NVRAM\r\n", wifi_master_slave_forceap);
     set_nvram_master_slave_forceap(wifi_master_slave_forceap);
     #endif
     rebuild_main_page();
@@ -1017,7 +1162,7 @@ void send_to_slaves(const char *str) {
 	    uint8_t last_idx = slave_ip_count - 1;
 	    WiFiClient slaveClient;
 	    if (slaveClient.connect(Slave_IPs[last_idx], 23, 200)) {
-		Serial.printf("Sending %s to %s via TCP\n\r", str, Slave_IPs[last_idx].toString().c_str());
+		Serial.printf("Sending %s to %s via TCP\r\n", str, Slave_IPs[last_idx].toString().c_str());
 		// Send the raw ASCII pattern number. The slave's Serial_Handler 
 		// loop will pick it up as digits and load it into new_pattern
 		slaveClient.print(str);
@@ -1031,7 +1176,7 @@ void send_to_slaves(const char *str) {
 	    for (uint16_t tryn = 1; tryn < 3; tryn++) {
 		for (uint8_t i = 0; i < slave_ip_count; i++) {
 		    if (udpMaster.beginPacket(Slave_IPs[i], 23)) {
-			Serial.printf("Sending %s to %s via UDP try %d\n\r", str, Slave_IPs[i].toString().c_str(), tryn);
+			Serial.printf("Sending %s to %s via UDP try %d\r\n", str, Slave_IPs[i].toString().c_str(), tryn);
 			udpMaster.println(str); // Send the pattern digits with a newline delimiter
 			udpMaster.endPacket();
 			delay(5);
@@ -1041,7 +1186,7 @@ void send_to_slaves(const char *str) {
 	    }
 	#endif
     } else {
-	Serial.printf("Wifi Master, but slave unknown, so cannot send pattern change\n\r");
+	Serial.printf("Wifi Master, but slave unknown, so cannot send pattern change\r\n");
     }
 }
 
@@ -1241,7 +1386,7 @@ void connectionStatus(const char *ssid, bool trying, bool failure, bool success)
       wifi_network_stable = true;
       Splitter.restart();
       // Need |St for serial sync with Pi
-      Serial.printf("|Started wifi, slave mode enabled? %d\n\r", WIFI_SLAVE_MODE);
+      Serial.printf("\r\n|Started wifi, slave mode enabled? %d\r\n", WIFI_SLAVE_MODE);
 
       restart_ota_service();
   }
@@ -1257,7 +1402,7 @@ void connectionStatus(const char *ssid, bool trying, bool failure, bool success)
 
   // 0 = WIFI_PS_NONE (disabled), 1 = WIFI_PS_MIN_MODEM, 2 = WIFI_PS_MAX_MODEM
   MSF_Print();
-  Serial.printf("%s: connectionStatus for '%s' is now '%s' fail cnt: %d, power save: %d\n\r", __func__, ssid, what, failure_cnt, ps_type);
+  Serial.printf("%s: connectionStatus for '%s' is now '%s' fail cnt: %d, power save: %d\r\n", __func__, ssid, what, failure_cnt, ps_type);
 
   if (!ap and failure_cnt > 1) {
       // For the wifi slave, allow switching forever between AP and home test network until one works
@@ -1719,7 +1864,7 @@ extern void display_iphostname();
           if (c < '0' || c > '3') { Serial.printf("%c invalid\r\n", c); break; }
           wifi_master_slave_forceap = c - '0';
   	  set_wifi_mode(wifi_master_slave_forceap);
-          Serial.printf("Saving Wifi Mode %d to NVRAM\n\r", wifi_master_slave_forceap);
+          Serial.printf("Saving Wifi Mode %d to NVRAM\r\n", wifi_master_slave_forceap);
   	set_nvram_master_slave_forceap(wifi_master_slave_forceap);
         } else {
   	  wifi_loop();
