@@ -1038,7 +1038,7 @@ void rebuild_main_page() {
     WebPages->addHtml([] (OmXmlWriter & w, int ref1, void *ref2)
     {
 	// Keep track of how many times the web page is rebuilt
-        w.puts(WIFI_SLAVE_MODE ? "Slave" : WIFI_FORCEAP_MODE ? "ForceAP" : "Master ");
+        w.puts(WIFI_SLAVE_MODE ? "Slave" : WIFI_FORCEAP_MODE ? "ForceAP" : "Master");
 	w.puts((String(" Built: ") + __DATE__ + " " + __TIME__ ).c_str());
 	w.puts(". Html Refresh: ");
 	w.puts(String(count).c_str());
