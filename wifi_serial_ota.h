@@ -1129,8 +1129,21 @@ void listen_for_master_broadcast() {
                 // Reject packets that do not match our defined network ID
                 String expected_beacon = get_beacon_id();
                 if (strncmp(beacon.beacon_id, expected_beacon.c_str(), sizeof(beacon.beacon_id)) != 0) {
-		    Serial.printf("!!!!!>>>>>>>>>>>>>  Slave ignoring beacon %s != %s from %s\r\n", beacon.beacon_id, expected_beacon.c_str(), senderIP.toString().c_str());
-                    return; 
+                    static bool logged_ignore_once = false;
+                    static uint32_t last_ignore_log_ms = 0;
+                    static uint32_t suppressed_ignore_cnt = 0;
+                    uint32_t now_ms = millis();
+                    if (!logged_ignore_once || (now_ms - last_ignore_log_ms) >= 300000UL) {
+                        Serial.printf("!!!!!>>>>>>>>>>>>>  Slave ignoring beacon %s != %s from %s (suppressed %lu)\r\n",
+                                      beacon.beacon_id, expected_beacon.c_str(), senderIP.toString().c_str(),
+                                      (unsigned long)suppressed_ignore_cnt);
+                        logged_ignore_once = true;
+                        last_ignore_log_ms = now_ms;
+                        suppressed_ignore_cnt = 0;
+                    } else {
+                        suppressed_ignore_cnt++;
+                    }
+                    return;
                 }
                 
                 if (senderIP != Master_IP || receivedToken != lastMasterBootToken) {
@@ -1805,20 +1818,28 @@ extern void display_iphostname();
       return (uint8_t)WIFI_AP_CHANNEL;
   }
 
+  static String cached_ap_ssid = "";
+  static bool ap_ssid_loaded = false;
+
   void set_ap_ssid(const String& new_ssid) {
       prefs.begin(NVRAM_BUCKET, false);
       String truncated = new_ssid.substring(0, 32);
       Serial.printf("%%%%%%%%%% saving apssid %s in %s\r\n", truncated.c_str(), NVRAM_BUCKET);
       prefs.putString("apssid", truncated);
       prefs.end();
+      cached_ap_ssid = (truncated.length() > 0) ? truncated : String(WIFI_AP_SSID);
+      ap_ssid_loaded = true;
   }
 
   String get_ap_ssid() {
-      prefs.begin(NVRAM_BUCKET, true);
-      String stored = prefs.getString("apssid", "");
-      prefs.end();
-      if (stored.length() > 0) return stored;
-      return String(WIFI_AP_SSID);
+      if (!ap_ssid_loaded) {
+          prefs.begin(NVRAM_BUCKET, true);
+          String stored = prefs.getString("apssid", "");
+          prefs.end();
+          cached_ap_ssid = (stored.length() > 0) ? stored : String(WIFI_AP_SSID);
+          ap_ssid_loaded = true;
+      }
+      return cached_ap_ssid;
   }
 
   static String cached_beacon_id = "";

@@ -124,7 +124,7 @@ class Framebuffer_GFX : public Adafruit_GFX {
   void newLedsPtr(CRGB *);
   void setfpsfreq(uint32_t _fpsfreq) { Serial.println("setfpsfreq deprecated, please use showfps(freq)"); };
   // Implement in derivative classes.
-  uint16_t backend_fps() { 
+  virtual uint16_t backend_fps() const { 
     Serial.println("backend_fps not implemented, write me or comment me out");
     return 0; 
   };
