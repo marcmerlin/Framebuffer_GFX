@@ -84,6 +84,7 @@ volatile bool wifi_network_stable = false;
   using SplitterUDP = WiFiUDP;
 #elif defined(ESP32)
   #include <WiFi.h>
+  #include <esp_timer.h>
   #if __has_include(<NetworkUdp.h>)
     #include <NetworkUdp.h>
     using SplitterUDP = NetworkUDP;
@@ -137,6 +138,30 @@ private:
   int txBufMax = 0;
   unsigned long txStalledUntilMs = 0;
 #endif
+
+  void printConnectBanner() {
+    #if defined(ESP32)
+      int64_t us = esp_timer_get_time();
+      uint64_t total_mins = (us > 0) ? ((uint64_t)us / 60000000ULL) : 0;
+    #else
+      uint64_t total_mins = (uint64_t)millis() / 60000ULL;
+    #endif
+    unsigned long days  = (unsigned long)(total_mins / 1440ULL);
+    unsigned int  hours = (unsigned int)((total_mins / 60ULL) % 24ULL);
+    unsigned int  mins  = (unsigned int)(total_mins % 60ULL);
+    #ifdef NVRAM
+      String host = get_hostname();
+      const char *host_str = host.c_str();
+    #else
+      const char *host_str = WIFI_HOSTNAME;
+    #endif
+    char banner[192];
+    snprintf(banner, sizeof(banner),
+             "\r\n--- Connected to Serial Splitter (%s) ---\r\n"
+             "Built: " __DATE__ " " __TIME__ " | Uptime: %02lu:%02u:%02u (dd:hh:mm)\r\n",
+             host_str, days, hours, mins);
+    client.print(banner);
+  }
 
 public:
   GenericSerialSplitter(T& hardwareSerial, uint16_t port = 23) {
@@ -242,7 +267,7 @@ public:
 	// Prevent 3s blocking stalls if TCP client stops reading, and disable Nagle buffering
         client.setTimeout(0);
         client.setNoDelay(true);
-        client.println("\n--- Connected to Serial Splitter ---");
+        printConnectBanner();
       } else {
         WiFiClient reject = server->accept();
         reject.stop(); 
@@ -255,7 +280,7 @@ public:
         client = server->available();
         client.setTimeout(0);
         client.setNoDelay(true);
-        client.println("\n--- Connected to Serial Splitter ---");
+        printConnectBanner();
       } else {
         WiFiClient reject = server->available();
         reject.stop();
@@ -268,7 +293,7 @@ public:
         if (client) client.stop();
         client = incoming;
         client.setTimeout(0);
-        client.println("\n--- Connected to Serial Splitter ---");
+        printConnectBanner();
       } else {
         incoming.stop();
       }
@@ -586,8 +611,9 @@ static void scan_mdns_client_hostnames() {
     Serial.printf("[mDNS] queryService(_arduino._tcp) returned %d\r\n", n);
     if (n <= 0) return;
 
-    uint8_t slot = 0;
-    for (int i = 0; i < n && slot < (MAX_SLAVES + 4); i++) {
+    static uint8_t next_evict = 0;
+    const uint8_t cache_cap = MAX_SLAVES + 4;
+    for (int i = 0; i < n; i++) {
         IPAddress addr = MDNS.address(i);
         String raw_host = String(MDNS.hostname(i));
         String host = extract_ota_hostname(raw_host);
@@ -595,13 +621,24 @@ static void scan_mdns_client_hostnames() {
                       i, addr.toString().c_str(), raw_host.c_str(), host.c_str());
         if ((uint32_t)addr == 0) continue;
         if (host.length() == 0) continue;
-        mdns_host_cache[slot].ip = addr;
-        strlcpy(mdns_host_cache[slot].hostname, host.c_str(), sizeof(mdns_host_cache[slot].hostname));
-        mdns_host_cache[slot].valid = true;
-        slot++;
-    }
-    for (uint8_t i = slot; i < (MAX_SLAVES + 4); i++) {
-        mdns_host_cache[i].valid = false;
+
+        int target = -1;
+        for (uint8_t j = 0; j < cache_cap; j++) {
+            if (mdns_host_cache[j].valid && mdns_host_cache[j].ip == addr) {
+                target = j;
+                break;
+            }
+            if (!mdns_host_cache[j].valid && target < 0) {
+                target = j;
+            }
+        }
+        if (target < 0) {
+            target = next_evict;
+            next_evict = (next_evict + 1) % cache_cap;
+        }
+        mdns_host_cache[target].ip = addr;
+        strlcpy(mdns_host_cache[target].hostname, host.c_str(), sizeof(mdns_host_cache[target].hostname));
+        mdns_host_cache[target].valid = true;
     }
 }
 
@@ -1446,11 +1483,10 @@ void connectionStatus(const char *ssid, bool trying, bool failure, bool success)
           // Note this forces a 4 client limit, we override in AUTO-HEAL callback
           WebServer->setAccessPoint(ap_ssid, WIFI_AP_PASSWORD);
 
-          // AP is up! Restart Splitter so it binds to the new AP interface (192.168.4.1)
+          // Reset Splitter so it rebinds once OWS_AP_START brings up the AP interface;
+          // ARDUINO_EVENT_WIFI_AP_START -> ap_needs_config will run enforce_ap_config() + restart_ota_service().
           Splitter.restart();
           failure_cnt = 0;
-
-          restart_ota_service();
       }
   }
 }
@@ -1481,7 +1517,10 @@ void set_wifi_mode(uint8_t msf) {
 
 uint8_t get_nvram_master_slave_forceap();
 // we need a callback because it calls the matrix we can't access here
+static bool wifi_setup_done = false;
+
 void wifi_setup(void (*main_page_callback)() = nullptr, void (*ota_start_callback)() = nullptr, void (*_wifi_connect_callback)() = nullptr) {
+  wifi_setup_done = true;
   wifi_main_page_callback = main_page_callback;
   wifi_connect_callback = _wifi_connect_callback;
   masterBootToken = esp_random();
@@ -1508,7 +1547,7 @@ void wifi_setup(void (*main_page_callback)() = nullptr, void (*ota_start_callbac
       pinMode(8, OUTPUT); // used as voltage source for wiring easiness
       digitalWrite(8, HIGH);
 
-      if (!digitalRead(WAVESHARE_MASTER_PIN) && wifi_master_slave_forceap < 2) {
+      if (!digitalRead(WAVESHARE_MASTER_PIN) && !digitalRead(WAVESHARE_FORCEAP_PIN) && wifi_master_slave_forceap < 2) {
 	  Serial.println(">>>>>>>>>>>>>> Waveshare Pin Configured for Wifi client (slave) mode");
 	  WIFI_SLAVE_MODE = true;
 	  WIFI_FORCEAP_MODE = false;
@@ -1646,7 +1685,10 @@ void wifi_loop() {
   WebServer->tick();
   if (ap_needs_config) {
       ap_needs_config = false;
-      enforce_ap_config();
+      if (WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA) {
+          enforce_ap_config();
+          restart_ota_service();
+      }
   }
 
   listen_for_master_broadcast(); // Slave reads this continuously
@@ -1710,6 +1752,24 @@ void wifi_loop() {
     if (!WIFI_SLAVE_MODE && wifi_network_stable) {
         scan_mdns_client_hostnames();
     }
+  }
+}
+
+void ota_die(const char *mesg) {
+  const char *msg = mesg ? mesg : "(null)";
+  Serial.printf("\r\n[FATAL] DIE: %s\r\n", msg);
+  if (!wifi_setup_done) {
+    Serial.println("[FATAL] Starting WiFi/OTA/Telnet for recovery...");
+    wifi_setup();
+  }
+  uint32_t last_msg_ms = 0;
+  while (1) {
+    wifi_loop();
+    if (!ota_in_progress && (millis() - last_msg_ms >= 5000)) {
+      last_msg_ms = millis();
+      Serial.printf("\r\n[FATAL] DIE (OTA/Telnet recovery active): %s\r\n", msg);
+    }
+    delay((uint32_t)10);
   }
 }
 
