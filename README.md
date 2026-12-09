@@ -2,6 +2,10 @@ Framebuffer::GFX: FastLED CRGB Backed Framebuffer
 =================================================
 Below is a summary of how things work, but you'll find more details on this post: http://marc.merlins.org/perso/arduino/post_2020-03-16_Framebuffer_GFX_-Choosing-between-its-3-2D-APIs_-FastLED-XY_-NeoMatrix_-and-LEDMatrix_-and-detail-of-its-many-supported-hardware-backends.html
 
+Or in video (7mn): https://www.youtube.com/watch?v=MZXVxOQocCE
+<a href="https://www.youtube.com/watch?v=MZXVxOQocCE">
+<img width="1613" height="974" alt="image" src="https://github.com/user-attachments/assets/fe3948f7-d767-4e75-b4da-a8c75158cf3b" />
+</a>
 
 How FrameBuffer::GFX fits and the glue drivers I wrote
 ------------------------------------------------------
